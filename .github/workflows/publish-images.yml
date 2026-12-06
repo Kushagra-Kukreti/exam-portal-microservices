@@ -1,0 +1,148 @@
+
+name: Build and Publish Microservices
+
+on:
+  push:
+    branches:
+      - main
+
+  pull_request:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+  packages: write
+
+jobs:
+
+  # JOB 1: Detect which microservices have changed
+  detect-changes:
+    name: Detect Changed Services
+    runs-on: ubuntu-latest
+
+    outputs:
+      matrix: ${{ steps.manual.outputs.matrix || steps.dynamic.outputs.matrix }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed files
+        if: github.event_name != 'workflow_dispatch'
+        uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            question:
+              - 'QuestionService/**'
+              - '.github/workflows/**'
+
+            quiz:
+              - 'QuizService/**'
+              - '.github/workflows/**'
+
+            gateway:
+              - 'ApiGateway/**'
+              - '.github/workflows/**'
+
+            registry:
+              - 'ServiceRegistry/**'
+              - '.github/workflows/**'
+
+      - name: Generate dynamic build matrix
+        if: github.event_name != 'workflow_dispatch'
+        id: dynamic
+        env:
+          QUESTION: ${{ steps.filter.outputs.question }}
+          QUIZ: ${{ steps.filter.outputs.quiz }}
+          GATEWAY: ${{ steps.filter.outputs.gateway }}
+          REGISTRY: ${{ steps.filter.outputs.registry }}
+        run: |
+          matrix=$(jq -cn \
+            --arg q "$QUESTION" \
+            --arg z "$QUIZ" \
+            --arg g "$GATEWAY" \
+            --arg r "$REGISTRY" \
+            '[
+              (if $q == "true" then
+                {"service":"question-service","context":"./QuestionService"}
+              else empty end),
+
+              (if $z == "true" then
+                {"service":"quiz-service","context":"./QuizService"}
+              else empty end),
+
+              (if $g == "true" then
+                {"service":"api-gateway","context":"./ApiGateway"}
+              else empty end),
+
+              (if $r == "true" then
+                {"service":"service-registry","context":"./ServiceRegistry"}
+              else empty end)
+            ]')
+
+          echo "Detected build matrix: $matrix"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+      - name: Build all services on manual execution
+        if: github.event_name == 'workflow_dispatch'
+        id: manual
+        run: |
+          echo 'matrix=[
+            {"service":"question-service","context":"./QuestionService"},
+            {"service":"quiz-service","context":"./QuizService"},
+            {"service":"api-gateway","context":"./ApiGateway"},
+            {"service":"service-registry","context":"./ServiceRegistry"}
+          ]' >> "$GITHUB_OUTPUT"
+
+
+  # JOB 2: Build and publish only affected services
+  build-and-push:
+    name: Build ${{ matrix.service }}
+    needs: detect-changes
+
+    if: needs.detect-changes.outputs.matrix != '[]'
+
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include: ${{ fromJSON(needs.detect-changes.outputs.matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and publish Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          platforms: linux/amd64,linux/arm64
+
+          push: ${{ github.event_name == 'push' }}
+
+          tags: |
+            ghcr.io/kushagra-kukreti/${{ matrix.service }}:latest
+            ghcr.io/kushagra-kukreti/${{ matrix.service }}:sha-${{ github.sha }}
+
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
